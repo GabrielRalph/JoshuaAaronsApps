@@ -62,12 +62,13 @@ function client(api) {
   const canvas = { getBoundingClientRect: () => ({ left: 0, top: 0, width: 800, height: 600 }) };
   const scene = { sys: { isActive: () => true }, game: { canvas, config: { width: 800, height: 600 } } };
   let frame;
+  const timers = [];
   const context = vm.createContext({
     window: { SquidlyAPI: api },
     document: { getElementById: id => elements[id], createElement: element },
     customElements: { get: () => true },
     TextEncoder, console,
-    setTimeout() {},
+    setTimeout(callback, delay) { timers.push({ callback, delay }); },
     requestAnimationFrame(callback) { frame = callback; }
   });
   vm.runInContext(adapter, context);
@@ -94,7 +95,7 @@ function client(api) {
     button[binding](layer[method], layer);
     buttons[name] = () => button[event]();
   }
-  return { layer, buttons, context, scene, elements, tick: () => frame() };
+  return { layer, buttons, context, scene, elements, timers, tick: () => frame() };
 }
 
 test("native opponent buttons wait for shared state and update both peers exactly once", () => {
@@ -498,24 +499,22 @@ test("near-limit history restores within a frame budget without historical callb
   console.log(`Near-limit restore p95: ${p95.toFixed(2)} ms (50 samples)`);
 });
 
-test("audio focus events are safe before assets load and respect mute afterwards", () => {
-  const context = vm.createContext({ GameVars_1: { GameVars: {} } });
-  vm.runInContext(
-    "var AudioManager = {};\n" +
-      bundle.slice(bundle.indexOf("    AudioManager.onBlur = "), bundle.indexOf("    return AudioManager;")),
-    context
-  );
-  assert.doesNotThrow(() => context.AudioManager.onBlur());
-  assert.doesNotThrow(() => context.AudioManager.onFocus());
+test("window blur and focus do not mute or unmute the game", () => {
   const changes = [];
-  context.GameVars_1.GameVars.gameData = { muted: false };
-  context.AudioManager.howl = { mute: value => changes.push(value) };
-  context.AudioManager.onBlur();
-  context.AudioManager.onFocus();
-  assert.deepEqual(changes, [true, false]);
-  context.GameVars_1.GameVars.gameData.muted = true;
-  context.AudioManager.onFocus();
-  assert.deepEqual(changes, [true, false], "focus must not override shared mute");
+  const base = function () {};
+  base.prototype.onBlur = function () {};
+  base.prototype.onFocus = function () {};
+  const context = vm.createContext({
+    Phaser: { Game: base },
+    __extends: (d, b) => { Object.setPrototypeOf(d, b); d.prototype = Object.create(b.prototype); d.prototype.constructor = d; },
+    AudioManager_1: { AudioManager: { howl: { mute: value => changes.push(value) } } }
+  });
+  const start = bundle.indexOf("var Game = /** @class */");
+  vm.runInContext(bundle.slice(start, bundle.indexOf("}(Phaser.Game));", start) + 16) + "\nthis.Game = Game;", context);
+  const game = new context.Game({});
+  game.onBlur();
+  game.onFocus();
+  assert.deepEqual(changes, []);
 });
 
 test("participant roll is accepted while the host's ready dice button is fading in", () => {
@@ -593,4 +592,105 @@ test("participant Replay is accepted while the host's outcome panel is fading in
   outcome.alpha = 1;
   host.tick();
   assert.equal(replayed, 1);
+});
+
+test("a host in a background tab still approves participant actions from the shared log", () => {
+  const shared = transport();
+  shared.seed("PFO");
+  const host = client(shared.api("host"));
+  attachBoard(host);
+  host.context.document.hidden = true;
+  const request = (id, code, at) => {
+    shared.api("participant").firebaseSet("snakes-and-ladders/participant-request", JSON.stringify({ id, code, at }));
+    shared.deliver();
+  };
+  shared.deliver();
+  request("background-roll", "D", 3);
+  assert.equal(shared.value().rejected, false);
+  assert.match(shared.value().log, /^PFO[1-6]$/);
+  request("stale-roll", "D", 3);
+  assert.equal(shared.value().log.length, 4, "a request made before the last action must be ignored");
+  assert.equal(shared.value().ack, "background-roll");
+  request("background-pause", "B", 4);
+  assert.equal(shared.value().rejected, true);
+  assert.equal(shared.value().log.length, 4);
+});
+
+test("participant continues without the host and hands back control when the host acts", () => {
+  const shared = transport();
+  shared.seed("P");
+  const participant = client(shared.api("participant"));
+  attachBoard(participant);
+  shared.deliver();
+  participant.tick();
+  participant.buttons.bot();
+  shared.deliver();
+  assert.equal(shared.value().log, "P", "the host is asked first");
+  participant.timers.find(timer => timer.delay === 3000).callback();
+  shared.deliver();
+  participant.tick();
+  assert.equal(shared.value().log, "PA");
+  assert.equal(participant.layer.mode, "bot");
+  participant.buttons.friend();
+  shared.deliver();
+  participant.tick();
+  assert.equal(shared.value().log, "PAF", "later actions do not wait for an absent host");
+  assert.equal(participant.elements["sync-status"].textContent, "");
+
+  const host = client(shared.api("host"));
+  attachBoard(host);
+  shared.deliver();
+  host.tick();
+  host.buttons.bot();
+  shared.deliver();
+  host.tick();
+  participant.tick();
+  assert.equal(shared.value().log, "PAFA");
+  participant.buttons.friend();
+  assert.equal(shared.value().log, "PAFA", "a returned host approves actions again");
+  shared.deliver();
+  assert.equal(shared.value().log, "PAFAF");
+  assert.equal(shared.value().by, "host");
+});
+
+test("participant triggers exactly one computer roll while the host is in the background", () => {
+  const shared = transport();
+  shared.seed("PAQ");
+  const host = client(shared.api("host"));
+  attachBoard(host);
+  host.context.document.hidden = true;
+  const participant = client(shared.api("participant"));
+  const board = attachBoard(participant);
+  shared.deliver();
+  participant.tick();
+  shared.deliver();
+  assert.match(shared.value().log, /^PAQ[1-6]$/);
+  participant.tick();
+  participant.tick();
+  shared.deliver();
+  assert.equal(board.manager.rolls, 1);
+  assert.equal(shared.value().log.length, 4);
+});
+
+test("a conflicting shared log is restored instead of stopping synchronization", () => {
+  const shared = transport();
+  shared.seed("PFO1");
+  const peer = client(shared.api("participant"));
+  const board = attachBoard(peer);
+  let restarts = 0;
+  Object.assign(board.scene, {
+    time: { paused: true }, anims: { resumeAll() {} },
+    scene: { restart() { restarts++; } }
+  });
+  shared.deliver();
+  peer.tick();
+  assert.equal(board.state().player, 1);
+  shared.seed("PFO2");
+  shared.deliver();
+  assert.equal(restarts, 1);
+  assert.equal(board.scene.time.paused, false);
+  peer.context.window.SquidlySnakes.boardReady(board.scene, board.manager, board.vars, peer.context.GameConstants);
+  peer.tick();
+  assert.equal(board.state().player, 2);
+  assert.doesNotMatch(peer.elements["sync-status"].textContent, /Reload/);
 });

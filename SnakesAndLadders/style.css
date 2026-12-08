@@ -27,17 +27,8 @@ body {
 #access-controls access-button[hover], #access-controls access-button:focus-visible {
   outline: 4px solid #ffe46b;
 }
-#sync-status {
-  position: fixed;
-  z-index: 20;
-  top: 0;
-  left: 0;
-  padding: 5px 8px;
-  background: #28334d;
-  color: white;
-  font: 14px Arial, sans-serif;
-}
-#sync-status:empty { display: none; }
+/* Sync diagnostics are kept for tests and the console, but not shown to players. */
+#sync-status { display: none; }
 #orientation {
   position: absolute;
   inset: 0;

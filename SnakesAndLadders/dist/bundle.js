@@ -222,7 +222,8 @@
 
       // With Web Audio, we just need to mute the master gain.
       if (self.usingWebAudio) {
-        self.masterGain.gain.setValueAtTime(muted ? 0 : self._volume, Howler.ctx.currentTime);
+        // Glide instead of stepping so mute/unmute does not click mid-waveform.
+        self.masterGain.gain.setTargetAtTime(muted ? 0 : self._volume, Howler.ctx.currentTime, 0.015);
       }
 
       // Loop through and mute all HTML5 Audio nodes.
@@ -947,13 +948,20 @@
       var node = sound._node;
       if (self._webAudio) {
         // Fire this when the sound is ready to play to begin Web Audio playback.
+        var deferred = false;
         var playWebAudio = function() {
           self._playLock = false;
           setParams();
           self._refreshBuffer(sound);
 
+          // A deferred play starts silent when a queued volume/fade will set its level, avoiding a full-volume burst.
+          var levelQueued = deferred && self._queue.some(function(item) {
+            return (item.event === 'volume' || item.event === 'fade') &&
+              (typeof item.id === 'undefined' || item.id === sound._id);
+          });
+
           // Setup the playback params.
-          var vol = (sound._muted || self._muted) ? 0 : sound._volume;
+          var vol = (sound._muted || self._muted || levelQueued) ? 0 : sound._volume;
           node.gain.setValueAtTime(vol, Howler.ctx.currentTime);
           sound._playStart = Howler.ctx.currentTime;
 
@@ -981,6 +989,7 @@
           playWebAudio();
         } else {
           self._playLock = true;
+          deferred = true;
 
           // Wait for the audio context to resume before playing.
           self.once('resume', playWebAudio);
@@ -1281,7 +1290,8 @@
           }
 
           if (self._webAudio && sound._node) {
-            sound._node.gain.setValueAtTime(muted ? 0 : sound._volume, Howler.ctx.currentTime);
+            // Glide instead of stepping so mute/unmute does not click mid-waveform.
+            sound._node.gain.setTargetAtTime(muted ? 0 : sound._volume, Howler.ctx.currentTime, 0.015);
           } else if (sound._node) {
             sound._node.muted = Howler._muted ? true : muted;
           }
@@ -1331,6 +1341,7 @@
         if (self._state !== 'loaded'|| self._playLock) {
           self._queue.push({
             event: 'volume',
+            id: id,
             action: function() {
               self.volume.apply(self, args);
             }
@@ -1390,6 +1401,7 @@
       if (self._state !== 'loaded' || self._playLock) {
         self._queue.push({
           event: 'fade',
+          id: id,
           action: function() {
             self.fade(from, to, len, id);
           }
@@ -3420,16 +3432,6 @@ var AudioManager = /** @class */ (function () {
         AudioManager.rate += .01;
         AudioManager.howl.rate(AudioManager.rate, AudioManager.loopID);
     };
-    AudioManager.onBlur = function () {
-        if (AudioManager.howl && !GameVars_1.GameVars.gameData.muted) {
-            AudioManager.howl.mute(true);
-        }
-    };
-    AudioManager.onFocus = function () {
-        if (AudioManager.howl && !GameVars_1.GameVars.gameData.muted) {
-            AudioManager.howl.mute(false);
-        }
-    };
     return AudioManager;
 }());
 exports.AudioManager = AudioManager;
@@ -3469,14 +3471,6 @@ var Game = /** @class */ (function (_super) {
         Game.currentInstance = _this;
         return _this;
     }
-    Game.prototype.onBlur = function () {
-        _super.prototype.onBlur.call(this);
-        AudioManager_1.AudioManager.onBlur();
-    };
-    Game.prototype.onFocus = function () {
-        _super.prototype.onFocus.call(this);
-        AudioManager_1.AudioManager.onFocus();
-    };
     return Game;
 }(Phaser.Game));
 exports.Game = Game;
@@ -4358,6 +4352,9 @@ var BoardManager = /** @class */ (function () {
     };
     return BoardManager;
 }());
+if (window.SquidlySnakes) {
+    window.SquidlySnakes.rulesReady(BoardManager, GameConstants_1.GameConstants);
+}
 exports.BoardManager = BoardManager;
 
 

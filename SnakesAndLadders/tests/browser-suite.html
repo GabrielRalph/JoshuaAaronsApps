@@ -378,6 +378,50 @@
         equal();
         assert(both(id => state(id).turns === 14 && peer(id).check.stats.rolls === 1), "AI resume duplicated a roll");
       });
+      await test("Participant plays while the host tab is in the background, then the host restores", async () => {
+        random = (1 - 0.5) / 6;
+        await reset("PFO", true);
+        await wait(() => both(ready), "friend match ready");
+        const host = peer("host"), queue = [], raf = host.requestAnimationFrame;
+        Object.defineProperty(host.document, "hidden", { configurable: true, get: () => true });
+        host.requestAnimationFrame = callback => { queue.push(callback); return 0; };
+        await new Promise(resolve => setTimeout(resolve, 100));
+        const hostTurns = state("host").turns;
+        for (let i = 1; i <= 3; i++) {
+          await activate("participant", "Roll dice");
+          await wait(() => state("participant").turns === i && ready("participant"), `background-host roll ${i}`);
+        }
+        assert(state("host").turns === hostTurns, "Background host should not animate while hidden");
+        assert(!/Reload/.test(peer("participant").document.querySelector("#sync-status").textContent), "Participant lost synchronization");
+        Object.defineProperty(host.document, "hidden", { configurable: true, get: () => false });
+        host.requestAnimationFrame = raf;
+        queue.splice(0).forEach(callback => raf(callback));
+        host.document.dispatchEvent(new host.Event("visibilitychange"));
+        await wait(() => both(ready) && state("host").turns === 3, "host restored after returning");
+        equal();
+        assert(peer("host").check.stats.rolls === 0, "Returning host animated its backlog");
+        await roll("host", 1);
+      });
+      await test("Participant continues a computer game after the host leaves and the host can rejoin", async () => {
+        random = (1 - 0.5) / 6;
+        await reset("PAO", true);
+        await wait(() => both(ready), "computer match ready");
+        const host = clients.get("host");
+        host.frame.remove();
+        host.generation = 0;
+        for (let turns = 2; turns <= 4; turns += 2) {
+          await activate("participant", "Roll dice");
+          await wait(() => state("participant").turns === turns && state("participant").turn === "player" &&
+            ready("participant"), `participant and computer turns ${turns}`);
+        }
+        assert(!/Reload/.test(peer("participant").document.querySelector("#sync-status").textContent), "Participant lost synchronization");
+        create("host");
+        await wait(() => ready("host") && state("host").turns === 4, "host rejoined");
+        equal();
+        await activate("host", "Roll dice");
+        await wait(() => both(id => state(id).turns === 6 && state(id).turn === "player" && ready(id)), "host and computer turns after rejoining");
+        equal();
+      });
       await test("Near-5 KB history restores without animation and stays within frame budget", async () => {
         await reset("PFO" + "M".repeat(4800), true);
         await wait(() => both(ready), "near-limit restoration");

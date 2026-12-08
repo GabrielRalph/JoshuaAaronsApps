@@ -34,6 +34,10 @@
   let board, manager, vars, constants, applying = false, die = 0, first = null;
   let queued = [], writing = false, inFlight = null, remoteRequest = null, initialized = false;
   let restoring = false, startingBoard = false;
+  let pendingAt = 0, pendingAuto = false, hostSilent = false, lastAutoRoll = 0;
+  // A participant commits its own action if the host has not answered within this time.
+  const hostFallbackMs = 3000;
+  const pendingTimeoutMs = 15000;
 
   function fail(message, error) {
     failed = true;
@@ -52,37 +56,50 @@
     }
   }
 
-  function submit(code) {
+  function hidden() {
+    return typeof document.hidden === "boolean" && document.hidden;
+  }
+
+  function settle(message) {
+    pending = null;
+    if (!pendingAuto) status.textContent = message;
+    pendingAuto = false;
+  }
+
+  function submit(code, auto = false) {
     if (failed || restoring || pending || !shared || current !== shared.log.length) return;
+    if (role !== "host" && role !== "participant") {
+      fail("Unable to identify your Squidly role.", new Error("Expected host or participant"));
+      return;
+    }
     const id = Date.now().toString(36) + Math.random().toString(36).slice(2);
     pending = id;
+    pendingAt = shared.log.length;
+    pendingAuto = auto;
     status.textContent = "";
     setTimeout(() => {
-      if (pending === id) fail("Synchronization timed out. Reload to reconnect.", new Error("Action was not acknowledged"));
-    }, 15000);
+      if (pending === id) settle("That action could not be confirmed. Please try again.");
+    }, pendingTimeoutMs);
     if (role === "host") {
-      queued.push({ id, code, participant: false });
+      queued.push({ id, code, at: pendingAt, participant: false });
       flush();
-    } else if (role === "participant") {
-      write(requestPath, JSON.stringify({ id, code }));
+    } else if (hostSilent) {
+      commitOwn(id, code);
     } else {
-      fail("Unable to identify your Squidly role.", new Error("Expected host or participant"));
+      write(requestPath, JSON.stringify({ id, code, at: pendingAt }));
+      setTimeout(() => commitOwn(id, code), hostFallbackMs);
     }
   }
 
-  function flush() {
-    if (failed || restoring || role !== "host" || writing || !shared || !queued.length ||
-        current !== shared.log.length) return;
-    const request = queued.shift();
+  function commit(request, allowed) {
     const code = request.code === "D" ? String(Math.floor(Math.random() * 6) + 1) :
       request.code === "O" ? (Math.random() > 0.5 ? "O" : "Q") : request.code;
-    const allowed = !(request.participant && (request.code === "B" || request.code === "U")) &&
-      canExecute(request.code);
     const next = {
       version: 1, log: shared.log + (allowed ? code : ""), ack: request.id,
       rejected: !allowed,
       seen: request.participant ? request.id : shared.seen,
-      muted: allowed && code === "M" ? !shared.muted : shared.muted
+      muted: allowed && code === "M" ? !shared.muted : shared.muted,
+      by: role
     };
     const value = JSON.stringify(next);
     if (new TextEncoder().encode(value).length > 5000) {
@@ -94,11 +111,38 @@
     write(statePath, value);
   }
 
+  // Used when the host is absent or its tab is suspended and cannot approve actions.
+  function commitOwn(id, code) {
+    if (failed || role !== "participant" || pending !== id || writing || !shared) return;
+    if (shared.log.length !== pendingAt || !allowedByLog(code, true)) {
+      settle("That action is no longer available.");
+      return;
+    }
+    hostSilent = true;
+    commit({ id, code, participant: true }, true);
+  }
+
+  function flush() {
+    if (failed || role !== "host" || writing || !shared || !queued.length) return;
+    // The live scene is only authoritative while this tab is visible and caught up.
+    const live = !restoring && current === shared.log.length && !hidden();
+    if (!live && !manager) return;
+    const request = queued.shift();
+    if (request.at !== undefined && request.at !== shared.log.length) {
+      // Stale: the requester discards it once it sees the log has moved on.
+      flush();
+      return;
+    }
+    const allowed = !(request.participant && (request.code === "B" || request.code === "U")) &&
+      (live ? canExecute(request.code) : allowedByLog(request.code, request.participant));
+    commit(request, allowed);
+  }
+
   function maybeRequest() {
     if (!remoteRequest || !shared || role !== "host") return;
     if (remoteRequest.id !== shared.seen && remoteRequest.id !== inFlight &&
         !queued.some(item => item.id === remoteRequest.id)) {
-      queued.push({ id: remoteRequest.id, code: remoteRequest.code, participant: true });
+      queued.push({ id: remoteRequest.id, code: remoteRequest.code, at: remoteRequest.at, participant: true });
     }
     remoteRequest = null;
     flush();
@@ -118,24 +162,37 @@
       if (next.version !== 1 || typeof next.log !== "string" ||
           !/^[PMSFAOQITRYCBU1-6]*$/.test(next.log) ||
           typeof next.ack !== "string" || typeof next.seen !== "string" ||
-          (next.muted !== undefined && typeof next.muted !== "boolean") ||
-          (shared && !next.log.startsWith(shared.log))) {
-        throw new Error("Invalid or conflicting action log");
+          (next.muted !== undefined && typeof next.muted !== "boolean")) {
+        throw new Error("Invalid action log");
       }
       if (next.muted === undefined) {
         next.muted = [...next.log].filter(code => code === "M").length % 2 === 1;
       }
       if (!shared && next.log.length) restoring = true;
+      // Simultaneous writes by both peers: the latest log wins and is restored directly.
+      const previous = shared ? shared.log : "";
+      const conflict = !next.log.startsWith(previous);
       shared = next;
       initialized = true;
       writing = false;
       inFlight = null;
-      const rejected = pending === next.ack && next.rejected === true;
-      if (pending === next.ack) pending = null;
+      if (next.by === "host") hostSilent = false;
+      if (conflict) {
+        let common = 0;
+        while (common < current && next.log[common] === previous[common]) common++;
+        if (common < current) resync();
+      }
+      let message = "";
+      if (pending && (pending === next.ack || next.log.length !== pendingAt)) {
+        if (!pendingAuto && (pending !== next.ack || next.rejected === true)) {
+          message = "That action is no longer available.";
+        }
+        pending = null;
+        pendingAuto = false;
+      }
       maybeRequest();
       flush();
-      if (!pending) status.textContent = restoring ? "Restoring shared game..." :
-        rejected ? "That action is no longer available." : "";
+      if (!pending) status.textContent = restoring ? "Restoring shared game..." : message;
     } catch (error) {
       fail("Unable to read the shared game. Reload to reconnect.", error);
     }
@@ -184,30 +241,14 @@
     return buttons.some(item => item.code === code && isAvailable(item, true));
   }
 
-  function restoreGame() {
-    const log = shared.log;
+  // Derive the shared game state from recorded results without invoking animations or callbacks.
+  function reduce(log) {
     const start = Math.max(log.lastIndexOf("P"), log.lastIndexOf("R"), log.lastIndexOf("Y"));
-    if (start < 0) {
-      current = log.length;
-      restoring = false;
-      status.textContent = "";
-      return;
-    }
-    if (!board || !board.sys.isActive()) {
-      const splash = buttons.find(item => item.code === "P" && item.button.scene &&
-        item.button.scene.sys.isActive());
-      if (splash && !startingBoard) {
-        startingBoard = true;
-        splash.button.scene.scene.start("BoardScene");
-      }
-      return;
-    }
-    // Reduce recorded results without invoking animations or gameplay callbacks.
     const state = {
       mode: constants.VS_PLAYER, turn: null, turns: 0, moves: 0,
       player: 0, bot: 0, die: 0, roller: null, winner: null, modal: null
     };
-    for (const code of log.slice(start + 1)) {
+    for (const code of start < 0 ? "" : log.slice(start + 1)) {
       if (code === "A") state.mode = constants.VS_AI;
       else if (code === "F") state.mode = constants.VS_PLAYER;
       else if (code === "B" && state.turn !== null && state.winner === null) state.modal = "pause";
@@ -233,6 +274,58 @@
         }
       }
     }
+    return { start, state };
+  }
+
+  // Validate an action against the shared log when the live scene cannot be used.
+  function allowedByLog(code, participant) {
+    if (!manager || !constants) return false;
+    let result;
+    try {
+      result = reduce(shared.log);
+    } catch (error) {
+      return false;
+    }
+    const state = result.state;
+    if (state.modal === "pause") return code === "U" && !participant;
+    if (result.start < 0) return code === "P" || code === "M";
+    if (state.winner !== null) return code === "Y";
+    if (state.turn === null) return code === "F" || code === "A" || code === "O";
+    if (state.modal === "settings") return code === "C" || code === "T" || code === "R";
+    if (state.modal === "instructions") return code === "I";
+    return code === "D" || code === "S" || code === "M" || (code === "B" && !participant);
+  }
+
+  // Rebuild the board from the log instead of replaying a backlog or a superseded action.
+  function resync() {
+    restoring = true;
+    if (!board || !board.sys.isActive()) return;
+    const scene = board;
+    board = null;
+    scene.time.paused = false;
+    scene.anims.resumeAll();
+    scene.scene.restart();
+  }
+
+  function restoreGame() {
+    const log = shared.log;
+    const start = Math.max(log.lastIndexOf("P"), log.lastIndexOf("R"), log.lastIndexOf("Y"));
+    if (start < 0) {
+      current = log.length;
+      restoring = false;
+      status.textContent = "";
+      return;
+    }
+    if (!board || !board.sys.isActive()) {
+      const splash = buttons.find(item => item.code === "P" && item.button.scene &&
+        item.button.scene.sys.isActive());
+      if (splash && !startingBoard) {
+        startingBoard = true;
+        splash.button.scene.scene.start("BoardScene");
+      }
+      return;
+    }
+    const state = reduce(log).state;
     board.restoreSharedState(state);
     current = log.length;
     restoring = false;
@@ -243,7 +336,7 @@
   }
 
   function replay() {
-    if (!online || failed || !shared || current >= shared.log.length) return;
+    if (!online || failed || !shared || (!restoring && current >= shared.log.length)) return;
     if (restoring) {
       try {
         restoreGame();
@@ -306,6 +399,13 @@
   function update() {
     replay();
     flush();
+    if (online && shared && board && board.sys.isActive() && !failed && !restoring && !pending &&
+        current === shared.log.length && manager.rollReady && vars.mode === constants.VS_AI &&
+        vars.currentTurn === constants.BOT && !vars.matchOver && !activeModal(board) &&
+        Date.now() - lastAutoRoll > 1000) {
+      lastAutoRoll = Date.now();
+      submit("D", true);
+    }
     if (board && board.gui && board.sys.isActive()) board.gui.setPauseButtonAvailable(role === "host");
     const canClose = board && activeModal(board) === board.settingsLayer &&
       !failed && !restoring && (!online || (!!shared && !pending && current === shared.log.length));
@@ -386,11 +486,16 @@
       buttons.push(item);
       return activate;
     },
+    rulesReady(boardManager, gameConstants) {
+      manager = boardManager;
+      constants = gameConstants;
+    },
     boardReady(scene, boardManager, gameVars, gameConstants) {
       board = scene;
       manager = boardManager;
       vars = gameVars;
       constants = gameConstants;
+      startingBoard = false;
       if (board.gui) board.gui.setPauseButtonAvailable(role === "host");
     },
     isHost() { return role === "host"; },
@@ -399,10 +504,21 @@
     mutedState() { return online && shared ? shared.muted : null; },
     interceptRoll() {
       if (!online || applying) return false;
-      if (role === "host" && shared && current === shared.log.length && !pending) submit("D");
+      // Either peer may request the computer's roll so the game continues without the host.
+      if (shared && current === shared.log.length && !pending) submit("D", true);
       return true;
     }
   };
+
+  if (online && typeof document.addEventListener === "function") {
+    document.addEventListener("visibilitychange", () => {
+      // A tab returning from the background restores its backlog instead of animating it.
+      if (!hidden() && shared && !restoring && !failed && shared.log.length - current > 1 &&
+          board && board.sys.isActive()) {
+        resync();
+      }
+    });
+  }
 
   closeSettings.addEventListener("access-click", closeSettingsLayer);
   closeSettings.addEventListener("keydown", event => {
@@ -413,7 +529,7 @@
   });
 
   if (!customElements.get("access-button")) {
-    import("../squidly-utils.js").catch(error => {
+    import("../../utilities/squidly-utils.js").catch(error => {
       document.getElementById("content").style.pointerEvents = "auto";
       fail("Accessible controls could not be loaded.", error);
     });
