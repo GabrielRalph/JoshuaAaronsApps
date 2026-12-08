@@ -413,7 +413,7 @@
   });
 
   if (!customElements.get("access-button")) {
-    import("../../utilities/squidly-utils.js").catch(error => {
+    import("../squidly-utils.js").catch(error => {
       document.getElementById("content").style.pointerEvents = "auto";
       fail("Accessible controls could not be loaded.", error);
     });
