@@ -1,0 +1,9 @@
+{
+  "name": "snakes-and-ladders",
+  "title": "Snakes & Ladders",
+  "subtitle": "Play together",
+  "version": "1.0.0",
+  "description": "Play the original Snakes & Ladders game together using Squidly.",
+  "author": "RavalMatic",
+  "icon": "assets/background.jpg"
+}

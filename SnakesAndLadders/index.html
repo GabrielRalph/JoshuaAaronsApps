@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <script>
+    (() => {
+      const base = document.querySelector("base") || document.head.appendChild(document.createElement("base"));
+      base.href = new URL("game/snakes-n-ladders/", base.href || document.baseURI).href;
+    })();
+  </script>
+  <meta charset="utf-8">
+  <meta http-equiv="X-UA-Compatible" content="IE=edge">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, minimum-scale=1">
+  <meta name="format-detection" content="telephone=no">
+  <meta name="HandheldFriendly" content="true">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="Snakes and Ladders">
+  <title>Snakes &amp; Ladders</title>
+  <link rel="stylesheet" href="/game/snakes-n-ladders/style.css">
+  <script defer src="/game/snakes-n-ladders/squidly-game.js"></script>
+  <script defer src="/game/snakes-n-ladders/dist/bundle.js"></script>
+</head>
+<body id="gameembed">
+  <div id="content"></div>
+  <div id="access-controls"></div>
+  <div id="sync-status" role="status" aria-live="polite"></div>
+  <div id="orientation"></div>
+</body>
+</html>

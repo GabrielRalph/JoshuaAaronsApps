@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Snakes &amp; Ladders browser tests</title>
+  <style>
+    body { margin: 0; font: 14px monospace; background: #eee; }
+    #peers { display: flex; height: 60vh; }
+    iframe { width: 50%; height: 100%; border: 0; }
+    pre { white-space: pre-wrap; padding: 12px; }
+  </style>
+</head>
+<body>
+  <div id="peers"></div>
+  <pre id="results">Running local two-peer tests. No real Squidly session data is used.</pre>
+  <script type="module">
+    const output = document.getElementById("results");
+    const report = window.suiteResults = { passed: [], errors: [], metrics: {}, complete: false };
+    const clients = new Map(), values = new Map(), listeners = new Map();
+    const gameURL = new URL("../", location.href).href;
+    const response = await fetch(new URL("index.html", gameURL));
+    if (!response.ok) throw new Error(`Game HTML: HTTP ${response.status}`);
+    const html = (await response.text()).replace(/<!-- Code injected by live-server -->[\s\S]*?<\/script>/, "");
+    let random = 0.9;
+    const assert = (condition, message) => { if (!condition) throw new Error(message); };
+    const wait = async (predicate, message, timeout = 15000) => {
+      const start = performance.now();
+      while (!predicate()) {
+        if (performance.now() - start > timeout) throw new Error(`Timed out: ${message}`);
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+    };
+    const test = async (name, run) => {
+      await run();
+      report.passed.push(name);
+      output.textContent += `\nPASS ${name}`;
+    };
+    const active = (id, generation) => clients.get(id)?.generation === generation;
+    window.harness = {
+      random(id) { return id === "host" ? random : 0.1; },
+      api(id, generation) {
+        return {
+          addSessionInfoListener(callback) { callback({ user: id, appName: "local-test" }); },
+          firebaseOnValue(key, callback) {
+            const entries = listeners.get(key) || [];
+            entries.push({ id, generation, callback });
+            listeners.set(key, entries);
+            setTimeout(() => { if (active(id, generation)) callback(values.get(key) ?? null); }, 20);
+          },
+          firebaseSet(key, value) {
+            if (!active(id, generation)) return;
+            assert(typeof value === "string", "Firebase values must be primitive strings");
+            const bytes = new TextEncoder().encode(JSON.stringify(value)).length;
+            assert(bytes <= 5120, `Firebase payload exceeded 5 KB: ${bytes}`);
+            report.metrics.maxPayloadBytes = Math.max(report.metrics.maxPayloadBytes || 0, bytes);
+            values.set(key, value);
+            for (const entry of listeners.get(key) || []) {
+              setTimeout(() => {
+                if (active(entry.id, entry.generation)) entry.callback(value);
+              }, 20);
+            }
+          }
+        };
+      },
+      error(id, message) { report.errors.push(`${id}: ${message}`); }
+    };
+    function create(id) {
+      const previous = clients.get(id);
+      previous?.frame.remove();
+      const generation = (previous?.generation || 0) + 1;
+      const frame = document.createElement("iframe");
+      clients.set(id, { frame, generation });
+      document.getElementById("peers").append(frame);
+      const setup = `
+        window.session_info={user:${JSON.stringify(id)},appName:"local-test"};
+        window.SquidlyAPI=parent.harness.api(${JSON.stringify(id)},${generation});
+        Math.random=()=>parent.harness.random(${JSON.stringify(id)});
+        window.audioContextCloses=0;
+        if(window.AudioContext){
+          const close=AudioContext.prototype.close;
+          AudioContext.prototype.close=function(){window.audioContextCloses++;return close.call(this)};
+        }
+        const getItem=Storage.prototype.getItem, setItem=Storage.prototype.setItem;
+        let saved=JSON.stringify({muted:${id === "host"}});
+        Storage.prototype.getItem=function(key){return key==="snake-and-ladders-data"?saved:getItem.call(this,key)};
+        Storage.prototype.setItem=function(key,value){if(key==="snake-and-ladders-data")saved=value;else setItem.call(this,key,value)};
+        const raf=requestAnimationFrame.bind(window);
+        window.timings=[];
+        window.requestAnimationFrame=callback=>raf(time=>{
+          const start=performance.now();callback(time);
+          if(callback.name==="update")window.timings.push(performance.now()-start);
+        });
+        window.addEventListener("error",e=>parent.harness.error(${JSON.stringify(id)},e.message));
+        window.addEventListener("unhandledrejection",e=>parent.harness.error(${JSON.stringify(id)},String(e.reason)));
+      `;
+      const hook = `
+        const register=SquidlySnakes.register, ready=SquidlySnakes.boardReady;
+        SquidlySnakes.register=(button,callback,context)=>{
+          if(context.constructor.name==="AudioButton")window.audioButton=context;
+          return register(button,callback,context);
+        };
+        SquidlySnakes.boardReady=(scene,manager,vars,constants)=>{
+          const stats={restores:0,rolls:0,wheel:null};
+          const restore=scene.restoreSharedState, roll=manager.rollDice, start=scene.startMatch;
+          scene.restoreSharedState=state=>{stats.restores++;return restore.call(scene,state)};
+          manager.rollDice=()=>{stats.rolls++;return roll.call(manager)};
+          scene.startMatch=()=>{stats.wheel={turn:vars.currentTurn,angle:scene.roulette.spin.angle};return start.call(scene)};
+          window.check={scene,manager,vars,constants,stats};
+          ready(scene,manager,vars,constants);
+        };
+      `;
+      frame.srcdoc = html.replace("<head>", `<head><base href="${gameURL}"><script>${setup}<\/script>`)
+        .replace("<" + "/body>", `<script defer src="data:text/javascript,${encodeURIComponent(hook)}"><\/script><` + "/body>");
+    }
+    const peer = id => clients.get(id).frame.contentWindow;
+    const controls = id => [...peer(id).document.querySelectorAll("access-button")].filter(button => !button.hidden);
+    const has = (id, label) => controls(id).some(button => button.getAttribute("aria-label") === label);
+    const both = predicate => ["host", "participant"].every(predicate);
+    const state = id => {
+      const c = peer(id).check;
+      return c && {
+        mode: c.vars.mode, turn: c.vars.currentTurn, turns: c.vars.turns, matchOver: c.vars.matchOver,
+        player: c.scene.boardContainer.playerChip.cellIndex, bot: c.scene.boardContainer.botChip.cellIndex
+      };
+    };
+    const equal = () => assert(JSON.stringify(state("host")) === JSON.stringify(state("participant")), "Peer gameplay states differ");
+    const ready = id => peer(id).check?.manager.rollReady;
+    async function activate(id, label, keyboard = false) {
+      await wait(() => has(id, label) && peer(id).customElements.get("access-button"), `${id} ${label}`);
+      const w = peer(id), button = controls(id).find(button => button.getAttribute("aria-label") === label);
+      if (keyboard) button.dispatchEvent(new w.KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+      else button.click();
+    }
+    async function reset(log = "", muted = false) {
+      for (const entry of clients.values()) entry.frame.remove();
+      clients.clear(); listeners.clear(); values.clear();
+      values.set("snakes-and-ladders/actions", JSON.stringify({ version: 1, log, ack: "", seen: "", muted }));
+      create("host"); create("participant");
+      await wait(() => both(id => peer(id).audioButton && peer(id).document.querySelector("#sync-status").textContent === ""), "peer initialization");
+    }
+    const audioMatches = muted => both(id => {
+      const w = peer(id), audio = w.audioButton;
+      return audio?.audioOffButton.visible === muted && audio.audioOnButton.visible === !muted &&
+        w.Howler?._howls.every(howl => howl._muted === muted);
+    });
+    async function roll(id, result) {
+      random = (result - 0.5) / 6;
+      const turns = state(id).turns;
+      await activate(id, "Roll dice");
+      await wait(() => both(id => state(id)?.turns === turns + 1 && ready(id)), "roll settled");
+      equal();
+    }
+    try {
+      await reset();
+      if (/Windows NT|Macintosh|X11; Linux/i.test(navigator.userAgent) &&
+          !/Android|iPhone|iPad|iPod/i.test(navigator.userAgent) &&
+          !(navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)) {
+        await test("Desktop Squidly startup keeps its audio context open", async () => {
+          assert(both(id => peer(id).audioContextCloses === 0), "Startup closed a Squidly audio context");
+        });
+      }
+      await test("Opposite saved sound preferences converge, including actual audio mute", async () => {
+        await wait(() => audioMatches(false), "initial shared sound");
+      });
+      await test("Participant mute and host keyboard unmute synchronize", async () => {
+        await activate("participant", "Toggle sound");
+        assert(peer("participant").document.querySelector("#sync-status").textContent === "", "Participant syncing label was displayed");
+        await wait(() => audioMatches(true), "shared mute");
+        await activate("host", "Toggle sound", true);
+        assert(peer("host").document.querySelector("#sync-status").textContent === "", "Host syncing label was displayed");
+        await wait(() => audioMatches(false), "shared unmute");
+      });
+      await test("Mute survives participant refresh on the splash screen", async () => {
+        await activate("host", "Toggle sound");
+        await wait(() => audioMatches(true), "mute before refresh");
+        create("participant");
+        await wait(() => audioMatches(true) && has("participant", "Play"), "refreshed sound");
+      });
+      await test("Play and opponent selection synchronize from either peer", async () => {
+        await activate("participant", "Play");
+        await wait(() => both(id => has(id, "Start game")), "opponent menu");
+        await activate("host", "Play against the computer");
+        await wait(() => both(id => state(id)?.mode === "vs ai"), "bot selection");
+        await activate("participant", "Play with a friend");
+        await wait(() => both(id => state(id)?.mode === "vs player"), "friend selection");
+        equal();
+      });
+      await test("Wheel lands on the same player colour despite different random offsets", async () => {
+        random = 0.9;
+        await activate("participant", "Start game");
+        await wait(() => both(ready), "first spin");
+        const wheels = ["host", "participant"].map(id => peer(id).check.stats.wheel);
+        assert(wheels.every(wheel => wheel?.turn === "player" && wheel.angle > 0), "Wheel colour disagrees");
+        equal();
+        assert(audioMatches(true), "Scene transition lost shared mute");
+      });
+      await test("Ladders, retained sixes, snakes and alternating player turns agree", async () => {
+        await roll("host", 4);
+        assert(state("host").player === 14 && state("host").turn === "bot", "Ladder/turn mismatch");
+        await roll("participant", 6);
+        assert(state("host").bot === 6 && state("host").turn === "bot", "Six lost extra turn");
+        await roll("host", 1);
+        await roll("participant", 1);
+        assert(state("host").player === 3, "Snake destination mismatch");
+      });
+      await test("Settings, instructions and native background dismissal synchronize", async () => {
+        await activate("host", "Settings");
+        await wait(() => both(id => has(id, "How to play")), "settings");
+        await activate("participant", "How to play");
+        await wait(() => both(id => has(id, "Close instructions")), "instructions");
+        await activate("host", "Close instructions", true);
+        await wait(() => both(id => has(id, "Settings")), "instructions closed");
+        await activate("participant", "Settings");
+        await wait(() => both(id => has(id, "How to play")), "settings again");
+        peer("host").check.scene.settingsLayer.list[0].emit("pointerdown");
+        await wait(() => both(id => has(id, "Settings")), "native settings dismissal");
+      });
+      await test("Refresh skips history and retains sound, positions, turn and menus", async () => {
+        const before = state("host");
+        await activate("host", "Settings");
+        await wait(() => both(id => has(id, "How to play")), "settings before refresh");
+        create("participant");
+        await wait(() => has("participant", "How to play"), "refreshed settings");
+        assert(JSON.stringify(state("participant")) === JSON.stringify(before), "Refresh changed board");
+        assert(peer("participant").check.stats.rolls === 0, "History animated on refresh");
+        assert(audioMatches(true), "Refresh lost mute");
+        await activate("host", "Close settings");
+        await wait(() => both(id => has(id, "Settings")), "settings closed");
+      });
+      await test("Host refresh with a pending participant roll converges", async () => {
+        random = 0.3;
+        const turns = state("participant").turns;
+        await activate("participant", "Roll dice");
+        create("host");
+        await wait(() => both(id => ready(id) && state(id)?.turns === turns + 1), "host rejoined pending roll");
+        equal();
+      });
+      await test("Atlas 5 pause is host-only and both peers reuse the same pause panel", async () => {
+        await wait(() => has("host", "Pause game"), "host pause available");
+        assert(!has("participant", "Pause game") && !peer("participant").check.scene.gui.pauseButton.visible, "Participant has a pause button");
+        const gui = peer("host").check.scene.gui;
+        assert(gui.pauseButton.texture.key === "texture_atlas_5", "Wrong pause artwork");
+        assert(gui.pauseButton.x < gui.settingsButton.x, "Pause must be beside Settings");
+        await activate("host", "Pause game");
+        await wait(() => both(id => peer(id).check.scene.pauseLayer?.active), "shared pause panels");
+        await wait(() => has("host", "Resume game"), "host resume available");
+        assert(controls("participant").length === 0, "Participant controls remain selectable");
+        assert(controls("host").length === 1, "Only host Resume should be selectable");
+        assert(both(id => {
+          const panel = peer(id).check.scene.pauseLayer.scaledItemsContainer;
+          return panel.list[0].frame.name === "header_game_paused" &&
+            panel.list[1].frame.name === "layout_base" &&
+            panel.list[2].style.fontFamily === "BladiTwo4F";
+        }), "Pause popup did not reuse existing styling and supplied header");
+        assert(peer("host").check.scene.pauseLayer.scaledItemsContainer.list[3].frame.name === "btn_resume_off", "Wrong resume artwork");
+      });
+      await test("Paused native inputs, background dismissal and participant requests cannot change state", async () => {
+        const before = values.get("snakes-and-ladders/actions");
+        for (const id of ["host", "participant"]) {
+          const c = peer(id).check, gui = c.scene.gui;
+          gui.diceButton.emit("pointerdown");
+          gui.settingsButton.emit("pointerup");
+          gui.audioButton.audioOnButton.emit("pointerdown");
+          gui.audioButton.audioOffButton.emit("pointerdown");
+          gui.pauseButton.emit("pointerdown");
+          c.scene.pauseLayer.list[0].emit("pointerdown");
+          assert(!gui.settingsButton.input.enabled && !gui.diceButton.input.enabled, "Native controls remain enabled");
+        }
+        await new Promise(resolve => setTimeout(resolve, 150));
+        assert(values.get("snakes-and-ladders/actions") === before, "Native input changed paused state");
+        const previousLog = JSON.parse(before).log;
+        for (const code of ["U", "D", "M", "S"]) {
+          const id = `blocked-${code}`;
+          peer("participant").SquidlyAPI.firebaseSet("snakes-and-ladders/participant-request", JSON.stringify({ id, code }));
+          await wait(() => JSON.parse(values.get("snakes-and-ladders/actions")).ack === id, "blocked request acknowledgment");
+          const value = JSON.parse(values.get("snakes-and-ladders/actions"));
+          assert(value.rejected && value.log === previousLog, `Paused participant request ${code} was accepted`);
+        }
+        equal();
+      });
+      await test("Refreshing either peer preserves pause and only refreshed host can resume", async () => {
+        for (const id of ["participant", "host"]) {
+          create(id);
+          await wait(() => peer(id).check?.scene.pauseLayer?.active, `${id} pause restoration`);
+          assert(peer(id).check.stats.rolls === 0 && peer(id).check.scene.time.paused, "Refresh replayed history or lost pause");
+          equal();
+        }
+        await activate("host", "Resume game", true);
+        await wait(() => both(id => !peer(id).check.scene.pauseLayer?.active && has(id, "Settings")), "shared resume");
+        equal();
+        assert(both(id => !peer(id).check.scene.time.paused), "Resume did not restart timers");
+      });
+      await test("Mid-roll pause freezes timers, tweens and dice animation, then resumes without duplicate moves", async () => {
+        const turns = state("host").turns;
+        for (const id of ["host", "participant"]) {
+          const w = peer(id), scene = w.check.scene;
+          w.pauseProbe = { x: 0, fired: false };
+          scene.tweens.add({ targets: w.pauseProbe, x: 100, duration: 1500 });
+          scene.time.delayedCall(1500, () => { w.pauseProbe.fired = true; });
+        }
+        random = (4 - 0.5) / 6;
+        await activate("participant", "Roll dice");
+        await wait(() => both(id => state(id).turns === turns + 1 && !ready(id)), "roll started");
+        await activate("host", "Pause game");
+        await wait(() => both(id => peer(id).check.scene.time.paused), "mid-roll pause");
+        const snapshot = id => {
+          const w = peer(id), scene = w.check.scene;
+          return JSON.stringify({
+            timers: scene.time._active.map(event => event.elapsed), probe: w.pauseProbe,
+            pink: scene.dice.playerDice.frame.name, blue: scene.dice.botDice.frame.name,
+            playerX: scene.boardContainer.playerChip.x, playerY: scene.boardContainer.playerChip.y,
+            botX: scene.boardContainer.botChip.x, botY: scene.boardContainer.botChip.y
+          });
+        };
+        await new Promise(resolve => setTimeout(resolve, 50));
+        const snapshots = ["host", "participant"].map(snapshot);
+        await new Promise(resolve => setTimeout(resolve, 1800));
+        assert(both(id => !peer(id).pauseProbe.fired), "Paused timer fired");
+        const drift = ["host", "participant"].map((id, i) => [id, snapshots[i], snapshot(id)]).filter(([, before, after]) => before !== after);
+        assert(!drift.length, `Gameplay progressed while paused: ${JSON.stringify(drift)}`);
+        await activate("host", "Resume game");
+        await wait(() => both(id => ready(id) && state(id).turns === turns + 1 && peer(id).pauseProbe.fired), "resumed roll and timers settled");
+        equal();
+      });
+      await test("Refresh during a paused roll skips animation and converges after host resume", async () => {
+        const turns = state("host").turns;
+        random = 0.1;
+        await activate("host", "Roll dice");
+        await wait(() => both(id => state(id).turns === turns + 1 && !ready(id)), "second roll started");
+        await activate("host", "Pause game");
+        await wait(() => both(id => peer(id).check.scene.time.paused), "second mid-roll pause");
+        create("participant");
+        await wait(() => peer("participant").check?.scene.pauseLayer?.active, "mid-roll refresh restored pause");
+        assert(peer("participant").check.stats.rolls === 0, "Paused refresh replayed the roll");
+        await activate("host", "Resume game");
+        await wait(() => both(id => ready(id) && state(id).turns === turns + 1), "paused refreshed roll settled");
+        equal();
+      });
+      await test("Restart resets both peers without resetting shared mute", async () => {
+        await activate("participant", "Settings");
+        await wait(() => both(id => has(id, "Restart")), "restart available");
+        await activate("host", "Restart");
+        await wait(() => both(id => has(id, "Start game")), "restarted");
+        equal();
+        assert(state("host").turns === 0 && audioMatches(true), "Restart changed sound or retained turns");
+      });
+      await test("Opposite wheel outcome also agrees for both peers", async () => {
+        random = 0.1;
+        await activate("host", "Start game");
+        await wait(() => both(ready), "second spin");
+        assert(both(id => {
+          const wheel = peer(id).check.stats.wheel;
+          return wheel?.turn === "bot" && wheel.angle < 0;
+        }), "Second wheel colour disagrees");
+        equal();
+      });
+      await test("Computer completes an actual winning roll once and Replay resets both", async () => {
+        random = 0.1;
+        await reset("PAQ" + "6".repeat(13), true);
+        await wait(() => both(id => has(id, "Play again")), "computer win");
+        equal();
+        assert(state("host").bot === 100 && state("host").turns === 14, "Computer duplicated or lost a roll");
+        await activate("participant", "Play again");
+        await wait(() => both(id => has(id, "Start game")), "replay reset");
+        equal();
+        assert(audioMatches(true), "Replay lost shared mute");
+      });
+      await test("Paused computer turn survives refresh and resumes exactly one winning roll", async () => {
+        random = 0.1;
+        await reset("PAQ" + "6".repeat(13) + "B", true);
+        await wait(() => both(id => peer(id).check?.scene.pauseLayer?.active), "paused AI restore");
+        await new Promise(resolve => setTimeout(resolve, 500));
+        assert(both(id => peer(id).check.stats.rolls === 0), "AI rolled while paused");
+        create("host");
+        await wait(() => has("host", "Resume game"), "refreshed AI host resume");
+        await activate("host", "Resume game");
+        await wait(() => both(id => has(id, "Play again")), "resumed computer win");
+        equal();
+        assert(both(id => state(id).turns === 14 && peer(id).check.stats.rolls === 1), "AI resume duplicated a roll");
+      });
+      await test("Near-5 KB history restores without animation and stays within frame budget", async () => {
+        await reset("PFO" + "M".repeat(4800), true);
+        await wait(() => both(ready), "near-limit restoration");
+        assert(both(id => peer(id).check.stats.rolls === 0 && state(id).turns === 0), "Near-limit log replayed");
+        await wait(() => both(id => peer(id).timings.length >= 180), "performance samples");
+        const samples = ["host", "participant"].flatMap(id => peer(id).timings).sort((a, b) => a - b);
+        const p95 = samples[Math.floor(samples.length * 0.95)];
+        report.metrics.adapterFrameP95Ms = Number(p95.toFixed(3));
+        report.metrics.adapterFrameSamples = samples.length;
+        assert(p95 < 16.7, `Adapter p95 ${p95.toFixed(2)} ms exceeded one frame`);
+        assert(audioMatches(true), "Near-limit restore lost explicit mute");
+        assert(both(id => peer(id).document.querySelectorAll("access-button").length <= 10), "Control leak");
+      });
+      assert(report.errors.length === 0, `Unexpected browser errors:\n${report.errors.join("\n")}`);
+      report.complete = true;
+      output.textContent += `\nALL ${report.passed.length} BROWSER TESTS PASSED\n${JSON.stringify(report.metrics)}`;
+    } catch (error) {
+      report.lastState = ["host", "participant"].map(id => {
+        const w = peer(id), c = w.check;
+        return {
+          id, state: state(id), ready: c?.manager.rollReady, blocked: c?.vars.diceBlocked,
+          stats: c?.stats, controls: controls(id).map(button => button.getAttribute("aria-label")),
+          status: w.document.querySelector("#sync-status")?.textContent
+        };
+      });
+      report.lastSharedState = values.get("snakes-and-ladders/actions");
+      report.failure = error.stack || String(error);
+      report.complete = true;
+      output.textContent += `\nFAIL ${report.failure}`;
+      console.error(error);
+    } finally {
+      for (const entry of clients.values()) entry.frame.remove();
+      clients.clear();
+    }
+  </script>
+</body>
+</html>

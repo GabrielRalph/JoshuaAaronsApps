@@ -1,0 +1,124 @@
+{
+  "textures": [
+    {
+      "image": "texture_atlas_5.png",
+      "format": "RGBA8888",
+      "size": {
+        "w": 320,
+        "h": 180
+      },
+      "scale": 1,
+      "frames": [
+        {
+          "filename": "btn_pause_off",
+          "rotated": false,
+          "trimmed": false,
+          "sourceSize": {
+            "w": 63,
+            "h": 64
+          },
+          "spriteSourceSize": {
+            "x": 0,
+            "y": 0,
+            "w": 63,
+            "h": 64
+          },
+          "frame": {
+            "x": 1,
+            "y": 1,
+            "w": 63,
+            "h": 64
+          }
+        },
+        {
+          "filename": "btn_pause_on",
+          "rotated": false,
+          "trimmed": false,
+          "sourceSize": {
+            "w": 63,
+            "h": 64
+          },
+          "spriteSourceSize": {
+            "x": 0,
+            "y": 0,
+            "w": 63,
+            "h": 64
+          },
+          "frame": {
+            "x": 66,
+            "y": 1,
+            "w": 63,
+            "h": 64
+          }
+        },
+        {
+          "filename": "btn_resume_off",
+          "rotated": false,
+          "trimmed": false,
+          "sourceSize": {
+            "w": 63,
+            "h": 64
+          },
+          "spriteSourceSize": {
+            "x": 0,
+            "y": 0,
+            "w": 63,
+            "h": 64
+          },
+          "frame": {
+            "x": 1,
+            "y": 67,
+            "w": 63,
+            "h": 64
+          }
+        },
+        {
+          "filename": "btn_resume_on",
+          "rotated": false,
+          "trimmed": false,
+          "sourceSize": {
+            "w": 63,
+            "h": 64
+          },
+          "spriteSourceSize": {
+            "x": 0,
+            "y": 0,
+            "w": 63,
+            "h": 64
+          },
+          "frame": {
+            "x": 66,
+            "y": 67,
+            "w": 63,
+            "h": 64
+          }
+        },
+        {
+          "filename": "header_game_paused",
+          "rotated": false,
+          "trimmed": false,
+          "sourceSize": {
+            "w": 318,
+            "h": 46
+          },
+          "spriteSourceSize": {
+            "x": 0,
+            "y": 0,
+            "w": 318,
+            "h": 46
+          },
+          "frame": {
+            "x": 1,
+            "y": 133,
+            "w": 318,
+            "h": 46
+          }
+        }
+      ]
+    }
+  ],
+  "meta": {
+    "app": "https://www.codeandweb.com/texturepacker",
+    "version": "3.0"
+  }
+}
